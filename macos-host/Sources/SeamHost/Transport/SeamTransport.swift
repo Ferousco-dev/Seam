@@ -100,3 +100,11 @@ public enum MonotonicClock {
         DispatchTime.now().uptimeNanoseconds / 1_000
     }
 }
+
+public extension SeamTransport {
+    /// True while the transport holds an authenticated, open session.
+    var isReady: Bool {
+        if case .ready = state { return true }
+        return false
+    }
+}

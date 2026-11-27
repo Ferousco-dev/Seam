@@ -19,7 +19,11 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
     private var udpSequence: UInt64 = 0
     private var authenticator: SeamAuthenticator?
 
+    /// Serialises writes so frames never interleave. Held for the duration of a (bounded) write.
     private let writeLock = NSLock()
+    /// Guards `running`, the fds and `heartbeatTimer`. Never held across I/O, so `disconnect()`
+    /// can always proceed even while a writer is blocked in `write()`.
+    private let stateLock = NSLock()
     private var tcpReaderThread: Thread?
     private var udpReaderThread: Thread?
     private var heartbeatTimer: DispatchSourceTimer?
@@ -84,6 +88,7 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
             }
         }
         _ = Darwin.fcntl(tFd, F_SETFL, origFlags)
+        SocketTimeouts.apply(to: tFd)
 
         // 2. Open and connect UDP fast-path socket
         let uFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -104,6 +109,7 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
                 }
             }
             if udpRes == 0 {
+                SocketTimeouts.applyUdpReceivePoll(to: uFd)
                 self.udpFd = uFd
             } else {
                 Darwin.close(uFd)
@@ -120,7 +126,7 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
             )
             self.sessionId = assignedSessionId
             self.udpSequence = 0
-            self.running = true
+            stateLock.withLock { self.running = true }
             updateState(.ready(sessionId: assignedSessionId))
 
             startTcpReaderThread(fd: tFd)
@@ -142,9 +148,9 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
 
     public func send(_ frame: SeamOutboundFrame, reliability: SendReliability = .reliableOrdered) throws {
         writeLock.lock()
-        defer { writeLock.unlock() }
-
-        guard running, tcpFd >= 0 else {
+        let (live, tcpFd, udpFd) = stateLock.withLock { (running, self.tcpFd, self.udpFd) }
+        guard live, tcpFd >= 0 else {
+            writeLock.unlock()
             throw SeamTransportError.ioError("WifiHybridTransport is not connected")
         }
 
@@ -176,13 +182,22 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
                 return Darwin.send(udpFd, base, pkt.count, 0)
             }
             if sent == pkt.count {
+                writeLock.unlock()
                 return
             }
             // If UDP send fails for any reason, transparently fall through to TCP
         }
 
         let bytes = frame.serialize()
-        try writeAll(fd: tcpFd, bytes: bytes)
+        do {
+            try writeAll(fd: tcpFd, bytes: bytes)
+            writeLock.unlock()
+        } catch {
+            writeLock.unlock()
+            // A failed or partial write leaves the stream mid-frame; the session can't continue.
+            disconnect(reason: "\(error)")
+            throw error
+        }
     }
 
     public func sendPing() throws {
@@ -195,7 +210,8 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
         writeLock.lock()
         defer { writeLock.unlock() }
 
-        guard running, udpFd >= 0, let auth = authenticator else {
+        let (live, udpFd) = stateLock.withLock { (running, self.udpFd) }
+        guard live, udpFd >= 0, let auth = authenticator else {
             throw SeamTransportError.ioError("UDP fast-path is not connected")
         }
         udpSequence &+= 1
@@ -222,7 +238,7 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
     }
 
     public func disconnect(reason: String = "Client disconnected") {
-        writeLock.lock()
+        stateLock.lock()
         let wasRunning = running
         running = false
         let tFd = tcpFd
@@ -231,16 +247,17 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
         udpFd = -1
         let timer = heartbeatTimer
         heartbeatTimer = nil
-        writeLock.unlock()
+        stateLock.unlock()
 
         timer?.cancel()
-        if tFd >= 0 {
-            Darwin.shutdown(tFd, SHUT_RDWR)
-            Darwin.close(tFd)
-        }
-        if uFd >= 0 {
-            Darwin.close(uFd)
-        }
+        // shutdown() first so a writer blocked on these fds fails right away and releases
+        // writeLock; only then close, so the fd numbers can't be reused under that writer.
+        if tFd >= 0 { Darwin.shutdown(tFd, SHUT_RDWR) }
+        if uFd >= 0 { Darwin.shutdown(uFd, SHUT_RDWR) }
+        writeLock.lock()
+        if tFd >= 0 { Darwin.close(tFd) }
+        if uFd >= 0 { Darwin.close(uFd) }
+        writeLock.unlock()
         if wasRunning {
             updateState(.closed(reason: reason))
         }
@@ -270,15 +287,17 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.isRunning else { return }
             try? self.sendPing()
         }
-        self.heartbeatTimer = timer
+        stateLock.withLock { self.heartbeatTimer = timer }
         timer.resume()
     }
 
+    private var isRunning: Bool { stateLock.withLock { running } }
+
     private func tcpReaderLoop(fd: Int32) {
-        while running {
+        while isRunning {
             do {
                 let opcodeBytes = try readExact(fd: fd, count: 1)
                 let opcode = opcodeBytes[0]
@@ -340,7 +359,7 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
                     throw SeamTransportError.ioError(String(format: "Unknown Wi-Fi TCP opcode 0x%02X", opcode))
                 }
             } catch {
-                if running {
+                if isRunning {
                     disconnect(reason: "\(error)")
                 }
                 break
@@ -350,13 +369,13 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
 
     private func udpReaderLoop(fd: Int32) {
         var buf = [UInt8](repeating: 0, count: 64)
-        while running {
+        while isRunning {
             let n = buf.withUnsafeMutableBytes { rawBuf -> Int in
                 guard let base = rawBuf.baseAddress else { return -1 }
                 return Darwin.recv(fd, base, 64, 0)
             }
             if n <= 0 {
-                if !running { break }
+                if !isRunning { break }
                 continue
             }
             guard n == SeamAuthenticator.udpPacketSize,
@@ -393,8 +412,12 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
                 throw SeamTransportError.ioError("Remote peer closed Wi-Fi TCP socket (EOF)")
             }
             if n < 0 {
-                if errno == EINTR { continue }
-                throw SeamTransportError.ioError("Wi-Fi TCP read() failed (errno=\(errno))")
+                let err = errno
+                if err == EINTR { continue }
+                if SocketTimeouts.isTimeout(err) {
+                    throw SeamTransportError.ioError("No data from phone over Wi-Fi for \(SocketTimeouts.readMilliseconds) ms (heartbeat timeout)")
+                }
+                throw SeamTransportError.ioError("Wi-Fi TCP read() failed (errno=\(err))")
             }
             offset += n
         }
@@ -410,8 +433,12 @@ public final class WifiHybridTransport: SeamTransport, @unchecked Sendable {
                 return Darwin.write(fd, base.advanced(by: offset), count - offset)
             }
             if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                throw SeamTransportError.ioError("Wi-Fi TCP write() failed (errno=\(errno))")
+                let err = errno
+                if n < 0 && err == EINTR { continue }
+                if n < 0 && SocketTimeouts.isTimeout(err) {
+                    throw SeamTransportError.ioError("Wi-Fi TCP write() stalled for \(SocketTimeouts.writeMilliseconds) ms")
+                }
+                throw SeamTransportError.ioError("Wi-Fi TCP write() failed (errno=\(err))")
             }
             offset += n
         }

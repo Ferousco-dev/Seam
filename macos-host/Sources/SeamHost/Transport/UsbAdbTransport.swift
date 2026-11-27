@@ -10,7 +10,11 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
     public weak var delegate: (any SeamTransportDelegate)?
 
     private var socketFd: Int32 = -1
+    /// Serialises writes so frames never interleave. Held for the duration of a (bounded) write.
     private let writeLock = NSLock()
+    /// Guards `running`, `socketFd` and `heartbeatTimer`. Never held across I/O, so `disconnect()`
+    /// can always proceed even while a writer is blocked in `write()`.
+    private let stateLock = NSLock()
     private var readerThread: Thread?
     private var heartbeatTimer: DispatchSourceTimer?
     private var running = false
@@ -55,6 +59,7 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
             throw SeamTransportError.socketConnectionFailed("connect(127.0.0.1:\(port)) failed (errno=\(err))")
         }
 
+        SocketTimeouts.apply(to: fd)
         self.socketFd = fd
         updateState(.authenticating)
 
@@ -63,7 +68,7 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
                 readExact: { count in try self.readExact(fd: fd, count: count) },
                 writeAll: { bytes in try self.writeAll(fd: fd, bytes: bytes) }
             )
-            self.running = true
+            stateLock.withLock { self.running = true }
             updateState(.ready(sessionId: sessionId))
             startReaderThread(fd: fd)
             startHeartbeatTimer()
@@ -78,12 +83,20 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
     public func send(_ frame: SeamOutboundFrame, reliability: SendReliability = .reliableOrdered) throws {
         let bytes = frame.serialize()
         writeLock.lock()
-        defer { writeLock.unlock() }
-
-        guard running, socketFd >= 0 else {
+        let (live, fd) = stateLock.withLock { (running, socketFd) }
+        guard live, fd >= 0 else {
+            writeLock.unlock()
             throw SeamTransportError.ioError("UsbAdbTransport is not connected")
         }
-        try writeAll(fd: socketFd, bytes: bytes)
+        do {
+            try writeAll(fd: fd, bytes: bytes)
+            writeLock.unlock()
+        } catch {
+            writeLock.unlock()
+            // A failed or partial write leaves the stream mid-frame; the session can't continue.
+            disconnect(reason: "\(error)")
+            throw error
+        }
     }
 
     public func sendPing() throws {
@@ -92,19 +105,23 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
     }
 
     public func disconnect(reason: String = "Client disconnected") {
-        writeLock.lock()
+        stateLock.lock()
         let wasRunning = running
         running = false
         let fd = socketFd
         socketFd = -1
         let timer = heartbeatTimer
         heartbeatTimer = nil
-        writeLock.unlock()
+        stateLock.unlock()
 
         timer?.cancel()
         if fd >= 0 {
+            // shutdown() first so a writer blocked on this fd fails right away and releases
+            // writeLock; only then close, so the fd number can't be reused under that writer.
             Darwin.shutdown(fd, SHUT_RDWR)
+            writeLock.lock()
             Darwin.close(fd)
+            writeLock.unlock()
         }
         if wasRunning {
             updateState(.closed(reason: reason))
@@ -126,15 +143,17 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.isRunning else { return }
             try? self.sendPing()
         }
-        self.heartbeatTimer = timer
+        stateLock.withLock { self.heartbeatTimer = timer }
         timer.resume()
     }
 
+    private var isRunning: Bool { stateLock.withLock { running } }
+
     private func readerLoop(fd: Int32) {
-        while running {
+        while isRunning {
             do {
                 let opcodeBytes = try readExact(fd: fd, count: 1)
                 let opcode = opcodeBytes[0]
@@ -196,7 +215,7 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
                     throw SeamTransportError.ioError(String(format: "Unknown inbound opcode 0x%02X", opcode))
                 }
             } catch {
-                if running {
+                if isRunning {
                     disconnect(reason: "\(error)")
                 }
                 break
@@ -216,10 +235,14 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
                 throw SeamTransportError.ioError("Remote peer closed socket (EOF)")
             }
             if n < 0 {
-                if errno == EINTR {
+                let err = errno
+                if err == EINTR {
                     continue
                 }
-                throw SeamTransportError.ioError("read() failed (errno=\(errno))")
+                if SocketTimeouts.isTimeout(err) {
+                    throw SeamTransportError.ioError("No data from phone for \(SocketTimeouts.readMilliseconds) ms (heartbeat timeout)")
+                }
+                throw SeamTransportError.ioError("read() failed (errno=\(err))")
             }
             offset += n
         }
@@ -235,10 +258,14 @@ public final class UsbAdbTransport: SeamTransport, @unchecked Sendable {
                 return Darwin.write(fd, base.advanced(by: offset), count - offset)
             }
             if n <= 0 {
-                if n < 0 && errno == EINTR {
+                let err = errno
+                if n < 0 && err == EINTR {
                     continue
                 }
-                throw SeamTransportError.ioError("write() failed (errno=\(errno))")
+                if n < 0 && SocketTimeouts.isTimeout(err) {
+                    throw SeamTransportError.ioError("write() stalled for \(SocketTimeouts.writeMilliseconds) ms")
+                }
+                throw SeamTransportError.ioError("write() failed (errno=\(err))")
             }
             offset += n
         }

@@ -170,6 +170,13 @@ public final class UsbBootstrapper: Sendable {
         return .usbLocalhost(port: forwardedPort, serial: serial)
     }
 
+    /// Removes one `adb forward` created by `setupUsbForwardOnly`. Call it when the connect over
+    /// that forward fails; otherwise every retry leaves another listening port behind.
+    public func removeUsbForward(_ endpoint: SeamEndpoint) {
+        guard case let .usbLocalhost(port, serial) = endpoint else { return }
+        _ = try? runCommand([adbPath, "-s", serial, "forward", "--remove", "tcp:\(port)"], timeoutSeconds: 5)
+    }
+
     /// Queries active Wi-Fi / Hotspot IPv4 endpoints directly from a running daemon's log if present.
     public func queryWifiEndpointsFromDaemonLog(serial: String) -> [DiscoveredWifiEndpoint] {
         guard let logContent = try? runCommand([adbPath, "-s", serial, "shell", Self.readMarkersCmd]) else {

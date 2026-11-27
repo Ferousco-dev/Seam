@@ -129,9 +129,11 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
                         makePrimary: true
                     )) != nil {
                         Task { @MainActor [weak self] in
-                            self?.wifiTransport = wifi
-                            self?.rememberWifi(target.ipv4Address)
-                            self?.markConnected(name: nil)
+                            // The link may already have closed (and its close handler run) by now.
+                            guard let self, wifi.isReady else { return }
+                            self.wifiTransport = wifi
+                            self.rememberWifi(target.ipv4Address)
+                            self.markConnected(name: nil)
                         }
                         return
                     }
@@ -165,12 +167,14 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
                     makePrimary: true
                 )) != nil {
                     Task { @MainActor [weak self] in
-                        self?.usbTransport = usb
-                        self?.activeSerial = usbDevice.serial
-                        self?.markConnected(name: usbDevice.model)
+                        guard let self, usb.isReady else { return }
+                        self.usbTransport = usb
+                        self.activeSerial = usbDevice.serial
+                        self.markConnected(name: usbDevice.model)
                     }
                     return
                 }
+                boot.removeUsbForward(endpoint)
             }
 
             // Connected over USB only: attach Wi-Fi as a hot standby when it becomes reachable
@@ -187,9 +191,10 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
                         makePrimary: false
                     )) != nil {
                         Task { @MainActor [weak self] in
-                            self?.wifiTransport = wifi
-                            self?.rememberWifi(target.ipv4Address)
-                            self?.refreshActiveLink()
+                            guard let self, wifi.isReady else { return }
+                            self.wifiTransport = wifi
+                            self.rememberWifi(target.ipv4Address)
+                            self.refreshActiveLink()
                         }
                     }
                 }
@@ -207,8 +212,13 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
             do {
                 let (device, usbEndpoint, wifiEndpoints, auth, proc) = try boot.bootstrapSession(detachDaemon: true)
                 let usb = UsbAdbTransport()
-                try mux.addAndConnectTransport(usb, endpoint: usbEndpoint, authenticator: auth,
-                                               makePrimary: !device.isWirelessAdb)
+                do {
+                    try mux.addAndConnectTransport(usb, endpoint: usbEndpoint, authenticator: auth,
+                                                   makePrimary: !device.isWirelessAdb)
+                } catch {
+                    boot.removeUsbForward(usbEndpoint)
+                    throw error
+                }
 
                 var wifi: WifiHybridTransport?
                 if let target = wifiEndpoints.first {
@@ -224,10 +234,13 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
                     guard let self else { return }
                     self.agentProcess = proc
                     self.activeSerial = device.serial
-                    self.usbTransport = usb
-                    self.wifiTransport = wifi
-                    if let ip = wifiEndpoints.first?.ipv4Address, wifi != nil { self.rememberWifi(ip) }
                     self.isBootstrapping = false
+                    // Either link may already have closed (and its close handler run) by now.
+                    let liveWifi = wifi?.isReady == true ? wifi : nil
+                    if usb.isReady { self.usbTransport = usb }
+                    self.wifiTransport = liveWifi
+                    if let ip = wifiEndpoints.first?.ipv4Address, liveWifi != nil { self.rememberWifi(ip) }
+                    guard self.usbTransport != nil || liveWifi != nil else { return }
                     self.markConnected(name: device.model)
                 }
             } catch {
@@ -295,10 +308,12 @@ public final class SeamAppViewModel: ObservableObject, SeamTransportDelegate, Qu
 
     nonisolated public func transport(_ transport: any SeamTransport, didChangeState state: TransportState) {
         guard case .closed = state else { return }
-        let kind = transport.kind
+        let closed = transport as AnyObject
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if kind == .usbAdb { self.usbTransport = nil } else { self.wifiTransport = nil }
+            // Clear only the transport that closed: a newer one may already be in that slot.
+            if self.usbTransport === closed { self.usbTransport = nil }
+            if self.wifiTransport === closed { self.wifiTransport = nil }
             self.refreshActiveLink()
             if self.multiplexer.activePrimaryKind == nil {
                 if self.routingTarget == .android { self.edgeEngine.forceReturnToMacOS() }
