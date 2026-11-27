@@ -45,6 +45,26 @@ public final class UsbBootstrapper: Sendable {
     public static let remoteLogPath   = "/data/local/tmp/seam-agent.log"
     public static let remoteStampPath = "/data/local/tmp/seam-agent.stamp"
 
+    /// Above this size the daemon log is trimmed down to its bootstrap marker lines.
+    static let maxRemoteLogBytes = 256 * 1024
+
+    /// Prints only the bootstrap marker lines (`SEAM_AGENT_READY`, `SEAM_WIFI_ENDPOINT:`) of the daemon
+    /// log. The full log grows for as long as the daemon runs, so it is never pulled over ADB.
+    /// `-a` keeps grep reading text even if a truncated log has a sparse (NUL-filled) head.
+    static let readMarkersCmd =
+        "grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' \(remoteLogPath) 2>/dev/null || true"
+
+    /// Shrinks an oversized daemon log to just its marker lines. The daemon appends (`>>`), so
+    /// truncating the file underneath it is safe.
+    static let trimLogCmd =
+        "f=\(remoteLogPath); s=$(wc -c < $f 2>/dev/null || echo 0); " +
+        "if [ \"$s\" -gt \(maxRemoteLogBytes) ]; then " +
+        "grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' $f > $f.keep 2>/dev/null; " +
+        "cat $f.keep > $f; rm -f $f.keep; fi; true"
+
+    /// Default limit for one ADB call, so a wedged `adb` can never hang the host forever.
+    static let commandTimeoutSeconds: TimeInterval = 30
+
     private let adbPath: String
     private let localAgentJarPath: String
 
@@ -152,7 +172,7 @@ public final class UsbBootstrapper: Sendable {
 
     /// Queries active Wi-Fi / Hotspot IPv4 endpoints directly from a running daemon's log if present.
     public func queryWifiEndpointsFromDaemonLog(serial: String) -> [DiscoveredWifiEndpoint] {
-        guard let logContent = try? runCommand([adbPath, "-s", serial, "shell", "cat \(Self.remoteLogPath) 2>/dev/null || true"]) else {
+        guard let logContent = try? runCommand([adbPath, "-s", serial, "shell", Self.readMarkersCmd]) else {
             return []
         }
         return parseWifiEndpoints(fromLog: logContent)
@@ -277,12 +297,15 @@ public final class UsbBootstrapper: Sendable {
         // 2. Check if seam-agent is ALREADY running with the exact matching jar & auth key stamp.
         //    If so, reuse it seamlessly without interrupting active Wi-Fi connections!
         let expectedStamp = computeAgentStamp(jarPath: localAgentJarPath, authKeyHex: authenticator.secretKeyHex)
-        let probeCmd = "((pgrep -f seam_agent >/dev/null 2>&1 || ps -A 2>/dev/null | grep -q '[s]eam_agent') && cat \(Self.remoteStampPath) 2>/dev/null) || true"
+        //    `pgrep -f seam_agent` can't be used here: the probe shell's own command line contains the
+        //    pattern, so it always matches and a dead agent with a matching stamp would never be relaunched.
+        let probeCmd = "(pidof seam_agent >/dev/null 2>&1 && cat \(Self.remoteStampPath) 2>/dev/null) || true"
         let runningStamp = (try? runCommand([adbPath, "-s", target.serial, "shell", probeCmd]))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let wifiEndpoints: [DiscoveredWifiEndpoint]
         if !expectedStamp.isEmpty && runningStamp == expectedStamp {
+            _ = try? runCommand([adbPath, "-s", target.serial, "shell", Self.trimLogCmd])
             let (ready, existingEndpoints) = waitForDaemonLogReady(serial: target.serial, timeoutSeconds: 0.5)
             if ready {
                 wifiEndpoints = existingEndpoints
@@ -320,7 +343,7 @@ public final class UsbBootstrapper: Sendable {
         let launchScript = """
         rm -f \(Self.remoteLogPath); \
         printf '%s' '\(stamp)' > \(Self.remoteStampPath); \
-        nohup sh -c 'ANDROID_NO_USE_FWMARK_CLIENT=1 CLASSPATH=\(Self.remoteJarPath) app_process /system/bin --nice-name=seam_agent com.seam.agent.Main --server --detach --auth-key=\(authKeyHex)' >\(Self.remoteLogPath) 2>&1 </dev/null &
+        nohup sh -c 'ANDROID_NO_USE_FWMARK_CLIENT=1 CLASSPATH=\(Self.remoteJarPath) app_process /system/bin --nice-name=seam_agent com.seam.agent.Main --server --detach --auth-key=\(authKeyHex)' >>\(Self.remoteLogPath) 2>&1 </dev/null &
         """
         _ = try runCommand([adbPath, "-s", serial, "shell", launchScript])
 
@@ -375,7 +398,7 @@ public final class UsbBootstrapper: Sendable {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
 
         while Date() < deadline {
-            if let logContent = try? runCommand([adbPath, "-s", serial, "shell", "cat \(Self.remoteLogPath) 2>/dev/null || true"]),
+            if let logContent = try? runCommand([adbPath, "-s", serial, "shell", Self.readMarkersCmd], timeoutSeconds: 5),
                logContent.contains("SEAM_AGENT_READY") {
                 return (true, parseWifiEndpoints(fromLog: logContent))
             }
@@ -435,23 +458,55 @@ public final class UsbBootstrapper: Sendable {
         return ip
     }
 
-    private func runCommand(_ args: [String]) throws -> String {
+    /// Runs a command and returns its stdout.
+    ///
+    /// stdout and stderr are drained while the process runs. Reading them only after
+    /// `waitUntilExit()` deadlocks as soon as a command writes more than the pipe buffer (~64 KB):
+    /// the child blocks on write and never exits. That froze the whole host on a large daemon log.
+    private func runCommand(_ args: [String], timeoutSeconds: TimeInterval = UsbBootstrapper.commandTimeoutSeconds) throws -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
 
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        try proc.run()
-        proc.waitUntilExit()
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        let outStr = String(data: outData, encoding: .utf8) ?? ""
-        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        try proc.run()
+
+        let drained = DispatchGroup()
+        let outBox = DataBox()
+        let errBox = DataBox()
+        for (handle, box) in [(outPipe.fileHandleForReading, outBox), (errPipe.fileHandleForReading, errBox)] {
+            drained.enter()
+            DispatchQueue.global(qos: .utility).async {
+                box.data = handle.readDataToEndOfFile()
+                drained.leave()
+            }
+        }
+
+        if exited.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            proc.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL)
+                exited.wait()
+            }
+            // A grandchild (e.g. the adb server) may still hold the pipes open; don't wait on it.
+            _ = drained.wait(timeout: .now() + 1)
+            throw SeamTransportError.bootstrapFailed(
+                "Command '\(args.joined(separator: " "))' timed out after \(Int(timeoutSeconds))s"
+            )
+        }
+        // Normally instant. Bounded because a forked adb server can inherit and hold the pipes.
+        _ = drained.wait(timeout: .now() + 5)
+
+        let outStr = String(data: outBox.data, encoding: .utf8) ?? ""
+        let errStr = String(data: errBox.data, encoding: .utf8) ?? ""
 
         if proc.terminationStatus != 0 {
             throw SeamTransportError.bootstrapFailed(
@@ -460,4 +515,9 @@ public final class UsbBootstrapper: Sendable {
         }
         return outStr
     }
+}
+
+/// Holds pipe output written by one drain thread and read after `DispatchGroup.wait()`.
+private final class DataBox: @unchecked Sendable {
+    var data = Data()
 }

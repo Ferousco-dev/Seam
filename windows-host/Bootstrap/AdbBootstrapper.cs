@@ -39,6 +39,26 @@ namespace Seam.WindowsHost.Bootstrap
         private const string ReadyMarker = "SEAM_AGENT_READY";
         private const string WifiEndpointPrefix = "SEAM_WIFI_ENDPOINT:";
 
+        /// <summary>Above this size the daemon log is trimmed down to its bootstrap marker lines.</summary>
+        private const int MaxRemoteLogBytes = 256 * 1024;
+
+        /// <summary>
+        /// Prints only the bootstrap marker lines of the daemon log. The full log grows for as long
+        /// as the daemon runs, so it is never pulled over adb. `-a` tolerates a sparse head.
+        /// </summary>
+        private const string ReadMarkersCmd =
+            "grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' " + RemoteLogPath + " 2>/dev/null || true";
+
+        /// <summary>
+        /// Shrinks an oversized daemon log to its marker lines. The daemon appends (`>>`), so
+        /// truncating the file underneath it is safe.
+        /// </summary>
+        private static readonly string TrimLogCmd =
+            "f=" + RemoteLogPath + "; s=$(wc -c < $f 2>/dev/null || echo 0); " +
+            "if [ \"$s\" -gt " + MaxRemoteLogBytes + " ]; then " +
+            "grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' $f > $f.keep 2>/dev/null; " +
+            "cat $f.keep > $f; rm -f $f.keep; fi; true";
+
         /// <summary>Upper bound for one adb invocation. adb is slow at worst by seconds.</summary>
         private static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(60);
 
@@ -148,9 +168,9 @@ namespace Seam.WindowsHost.Bootstrap
             TryRun(new[] { "-s", serial, "shell", "settings put secure show_ime_with_hard_keyboard 1" });
 
             string expectedStamp = ComputeAgentStamp(_localJarPath, auth.KeyHex);
+            // `pgrep -f seam_agent` matches the probe shell's own command line, so it is always true.
             string probe =
-                "((pgrep -f seam_agent >/dev/null 2>&1 || ps -A 2>/dev/null | grep -q '[s]eam_agent') && cat " +
-                RemoteStampPath + " 2>/dev/null) || true";
+                "(pidof seam_agent >/dev/null 2>&1 && cat " + RemoteStampPath + " 2>/dev/null) || true";
             string runningStamp = TryRun(new[] { "-s", serial, "shell", probe })?.Trim() ?? "";
 
             // Reuse the running agent only when it is *listening*, not merely when a process with
@@ -159,6 +179,7 @@ namespace Seam.WindowsHost.Bootstrap
             // which reached the user as "Remote peer closed the connection (EOF)".
             if (!forceRedeploy && expectedStamp.Length > 0 && runningStamp == expectedStamp && IsAgentListening(serial))
             {
+                TryRun(new[] { "-s", serial, "shell", TrimLogCmd });
                 var (ready, endpoints) = WaitForDaemonReady(serial, 0.5);
                 if (ready) return endpoints;
             }
@@ -232,7 +253,7 @@ namespace Seam.WindowsHost.Bootstrap
                 "nohup sh -c 'ANDROID_NO_USE_FWMARK_CLIENT=1 " +
                 $"CLASSPATH={RemoteJarPath} app_process /system/bin --nice-name=seam_agent " +
                 "com.seam.agent.Main --server --detach " +
-                $"--auth-key={authKeyHex}' >{RemoteLogPath} 2>&1 </dev/null &";
+                $"--auth-key={authKeyHex}' >>{RemoteLogPath} 2>&1 </dev/null &";
 
             TryRun(new[] { "-s", serial, "shell", launch });
 
@@ -255,7 +276,7 @@ namespace Seam.WindowsHost.Bootstrap
             {
                 string? log = TryRun(new[]
                 {
-                    "-s", serial, "shell", "cat " + RemoteLogPath + " 2>/dev/null || true"
+                    "-s", serial, "shell", ReadMarkersCmd
                 });
 
                 if (log != null && log.Contains(ReadyMarker))

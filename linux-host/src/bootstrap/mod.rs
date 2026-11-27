@@ -14,6 +14,28 @@ use crate::transport::SeamEndpoint;
 
 pub const REMOTE_JAR_PATH: &str = "/data/local/tmp/seam-agent.jar";
 pub const REMOTE_LOG_PATH: &str = "/data/local/tmp/seam-agent.log";
+
+/// Above this size the daemon log is trimmed down to its bootstrap marker lines.
+const MAX_REMOTE_LOG_BYTES: u64 = 256 * 1024;
+
+/// Shell snippet printing only the bootstrap marker lines of the daemon log. The full log grows
+/// for as long as the daemon runs, so it is never pulled over ADB. `-a` tolerates a sparse head.
+fn read_markers_cmd() -> String {
+    format!(
+        "grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' {} 2>/dev/null || true",
+        REMOTE_LOG_PATH
+    )
+}
+
+/// Shell snippet shrinking an oversized daemon log to its marker lines. The daemon appends
+/// (`>>`), so truncating the file underneath it is safe.
+fn trim_log_cmd() -> String {
+    format!(
+        "f={log}; s=$(wc -c < $f 2>/dev/null || echo 0); if [ \"$s\" -gt {max} ]; then grep -aE '^(SEAM_AGENT_READY|SEAM_WIFI_ENDPOINT:)' $f > $f.keep 2>/dev/null; cat $f.keep > $f; rm -f $f.keep; fi; true",
+        log = REMOTE_LOG_PATH,
+        max = MAX_REMOTE_LOG_BYTES,
+    )
+}
 pub const REMOTE_STAMP_PATH: &str = "/data/local/tmp/seam-agent.stamp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +166,10 @@ impl Bootstrapper {
                 .to_string();
 
         let wifi_endpoints = if !expected_stamp.is_empty() && running_stamp == expected_stamp {
+            let _ = run_adb_command(
+                &self.adb_bin,
+                &["-s", &device.serial, "shell", &trim_log_cmd()],
+            );
             if let Ok(endpoints) =
                 self.wait_for_log_ready(&device.serial, Duration::from_millis(500))
             {
@@ -206,7 +232,7 @@ impl Bootstrapper {
         )?;
 
         let launch_script = format!(
-            "rm -f {log}; printf '%s' '{stamp}' > {stamp_path}; nohup sh -c 'ANDROID_NO_USE_FWMARK_CLIENT=1 CLASSPATH={jar} app_process /system/bin --nice-name=seam_agent com.seam.agent.Main --server --detach --auth-key={key}' >{log} 2>&1 </dev/null &",
+            "rm -f {log}; printf '%s' '{stamp}' > {stamp_path}; nohup sh -c 'ANDROID_NO_USE_FWMARK_CLIENT=1 CLASSPATH={jar} app_process /system/bin --nice-name=seam_agent com.seam.agent.Main --server --detach --auth-key={key}' >>{log} 2>&1 </dev/null &",
             log = REMOTE_LOG_PATH,
             stamp = stamp,
             stamp_path = REMOTE_STAMP_PATH,
@@ -226,8 +252,9 @@ impl Bootstrapper {
     ) -> io::Result<Vec<DiscoveredWifiEndpoint>> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            let cat_cmd = format!("cat {} 2>/dev/null || true", REMOTE_LOG_PATH);
-            if let Ok(log) = run_adb_command(&self.adb_bin, &["-s", serial, "shell", &cat_cmd]) {
+            let markers_cmd = read_markers_cmd();
+            if let Ok(log) = run_adb_command(&self.adb_bin, &["-s", serial, "shell", &markers_cmd])
+            {
                 if log.contains("SEAM_AGENT_READY") {
                     let mut endpoints = Vec::new();
                     for line in log.lines() {
